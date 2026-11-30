@@ -1,5 +1,3 @@
-%%writefile lzss_cuda.cu
-// lzss_cuda.cu   build: nvcc -O3 lzss_cuda.cu -o lzss_cuda   run: ./lzss_cuda ../enwik8
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -23,7 +21,7 @@ __global__ void compress(unsigned char *in, int n, unsigned char *out, int *size
     while (pos < len) {
         // 1) find the longest match in the previous WINDOW bytes
         int best_len = 0, best_off = 0;
-        int max_len = min(len - pos, 18); 
+        int max_len = min(len - pos, 18);
         for (int w = max(0, pos - WINDOW); w < pos; w++) {
             int l = 0;
             while (l < max_len && src[w + l] == src[pos + l]) l++;
