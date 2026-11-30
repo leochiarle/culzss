@@ -1,0 +1,178 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{cite}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray},
+  xleftmargin=2pt,
+  xrightmargin=2pt,
+  aboveskip=4pt,
+  belowskip=2pt,
+  showstringspaces=false
+}
+
+\begin{document}
+
+\title{CULZSS in CUDA: Parallel LZSS Compression on the GPU}
+
+\author{\IEEEauthorblockN{Leonardo Chiarle}
+\IEEEauthorblockA{CS594 -- Advanced Accelerator Programming, 2026}}
+
+\maketitle
+
+\begin{abstract}
+Data compression saves storage space and network bandwidth, but it takes time. The CULZSS paper~\cite{culzss} uses a GPU to make LZSS compression faster. In this project I implemented the main idea of the paper in CUDA. The file is cut into slices, and one thread compresses one slice. I compared my program with a single-thread C implementation~\cite{dipperstein} on a 100~MB text file. The GPU program compresses 29 times faster and decompresses 3.3 times faster. The compressed file is 2.2 percentage points bigger. The results show the same trends as the paper.
+\end{abstract}
+
+\section{Background}
+
+LZSS~\cite{storer} is a lossless compression method. It keeps a window with the last bytes that it has read. For each position, it looks for the longest match between the next bytes and the window. If the match has at least 3 bytes, the program writes a pair (offset, length). If not, it writes the byte as it is. A flag bit tells the decoder which case it is. Decompression is simple: it reads the flags and copies bytes, and it does not search.
+
+Compression is slow because the search tests many positions for every byte. But the search in one part of the file does not need data from other parts, if matches cannot cross the border between the parts. This makes LZSS a good fit for a GPU, which runs thousands of threads at the same time.
+
+The CULZSS paper~\cite{culzss} has two versions. Version~1 cuts the data into chunks and gives each chunk to a thread. Version~2 also uses many threads for the match search inside one chunk. On a GTX 480, the paper reports speedups of 7 to 9 times for Version~1 and up to 18 times for Version~2, compared with a serial program. The compression ratio stays close to the serial one. In this project I implemented the idea of Version~1.
+
+\section{Methodology}
+
+\subsection{Design}
+
+The CPU baseline is the LZSS code of Dipperstein~\cite{dipperstein}, which the paper also uses. It has a window of 4096 bytes and matches of 3 to 18 bytes. A literal costs 9 bits and a match costs 17 bits. I wrote the CUDA program with the same settings, so both programs do the same work. At first, my GPU program used a window of 128 bytes and slices of 1~KB. That was not a fair test, because the GPU did much less work for each byte. So I changed it to the same window and match lengths as the CPU program. Table~\ref{tab:set} lists the final settings.
+
+The input is cut into slices of 16~KB. One thread compresses one slice with the serial LZSS loop. A thread can only look back inside its own slice. Each thread writes its result in its own output region in GPU memory and saves the size of its output. After that, the CPU writes the output file: the original size, the size of every slice, and the compressed data of every slice. The decoder also uses one thread per slice.
+
+Every 8 tokens start with a flag byte. A flag bit of 0 means a literal (1 byte). A flag bit of 1 means a match (2 bytes: a 12-bit offset and a 4-bit length). The cost per token is the same as in~\cite{dipperstein}.
+
+
+\begin{table}[t]
+\centering
+\caption{Settings of the two programs.}
+\label{tab:set}
+\footnotesize
+\begin{tabular}{lcc}
+\toprule
+ & CPU & GPU \\
+\midrule
+Window & 4096 B & 4096 B \\
+Match length & 3--18 B & 3--18 B \\
+Cost (literal / match) & 9 / 17 bits & 9 / 17 bits \\
+Work unit & whole file & 16 KB slice \\
+Parallelism & 1 thread & $\approx$6,100 threads \\
+Compiler & gcc -O3 & nvcc -O3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{GPU implementation}
+
+The core of the compression kernel is shown in Listing~1 (simplified).
+
+\begin{lstlisting}[caption={Core of the compression kernel (simplified).},captionpos=b,belowcaptionskip=2pt]
+s = blockIdx.x*blockDim.x + threadIdx.x; // my slice
+src = in + s*SLICE;  dst = out + s*OUT_MAX;
+while (pos < len) {
+  for (w = max(0, pos-WINDOW); w < pos; w++)
+    ... find longest match starting at w ...
+  if (best_len >= 3) write offset and length
+  else write the byte as a literal
+}
+\end{lstlisting}
+
+Every thread computes its slice number from the block and thread index. Then it uses its own input pointer (\texttt{src}) and its own output pointer (\texttt{dst}), so threads never write to the same memory and do not need to synchronize. I use 32 threads per block (one warp). A 100~MB file gives only about 6,100 threads, and small blocks spread them over more multiprocessors. The kernel reads the input directly from global memory. I did not use shared memory. The search loop takes most of the time.
+
+The output buffer has one region of 18,433 bytes for each slice. This is the worst case: all bytes are literals, plus the flag bytes. For enwik8, the buffer is about 112~MB, next to the 100~MB input. This is no problem for the 15~GB of the T4. The CPU then copies only the used bytes of each region into the file. The decoder puts the slices back in the same layout before it starts the kernel.
+
+\subsection{Test setup}
+
+I used enwik8~\cite{hutter}, the first 100~MB of the English Wikipedia. Both programs ran on the same machine, on Google Colab: an Intel Xeon CPU at 2.00~GHz and an NVIDIA Tesla T4 GPU with CUDA 13.0. The CPU program uses one thread. It was compiled with \texttt{gcc -O3}, and the CUDA program with \texttt{nvcc -O3}. I measured time with the Linux \texttt{time} command, so the times include reading and writing the files. For the GPU, they also include the copies to and from the GPU. I checked both programs with a round trip: after decompression, the file is identical to the original (checked with \texttt{diff}).
+
+\section{Results}
+
+\begin{table}[t]
+\centering
+\caption{Results on enwik8 (100 MB).}
+\label{tab:res}
+\small
+\begin{tabular}{lccc}
+\toprule
+ & CPU (1 thread) & GPU & Result \\
+\midrule
+Compression time & 248.4 s & 8.6 s & 29x faster \\
+Decompression time & 1.58 s & 0.48 s & 3.3x faster \\
+Compressed size & 49.05\% & 51.28\% & +2.2 points \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  name=c, ybar, width=0.52\columnwidth, height=4.2cm,
+  title={Compression}, title style={font=\footnotesize},
+  symbolic x coords={CPU,GPU}, xtick=data, enlarge x limits=0.5,
+  ymin=0, ymax=300, ylabel={Time (s)}, ylabel style={font=\footnotesize},
+  tick label style={font=\footnotesize}, bar width=18pt,
+  nodes near coords, point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize}]
+\addplot[fill=gray!60] coordinates {(CPU,248.4) [248.4] (GPU,8.6) [8.6]};
+\end{axis}
+\begin{axis}[
+  at={(c.east)}, anchor=west, xshift=0.9cm,
+  ybar, width=0.52\columnwidth, height=4.2cm,
+  title={Decompression}, title style={font=\footnotesize},
+  symbolic x coords={CPU,GPU}, xtick=data, enlarge x limits=0.5,
+  ymin=0, ymax=2, 
+  tick label style={font=\footnotesize}, bar width=18pt,
+  nodes near coords, point meta=explicit symbolic,
+  nodes near coords style={font=\scriptsize}]
+\addplot[fill=gray!60] coordinates {(CPU,1.58) [1.58] (GPU,0.48) [0.48]};
+\end{axis}
+\end{tikzpicture}
+\caption{Execution time on enwik8 (CPU with 1 thread, GPU is a Tesla T4).}
+\label{fig:time}
+\end{figure}
+
+Table~\ref{tab:res} and Fig.~\ref{fig:time} show the results. The compressed sizes are 49,049,713 bytes (CPU) and 51,284,697 bytes (GPU). Compression is 29 times faster. Both programs search the same 4096-byte window for every position, so the GPU wins because it runs thousands of searches at the same time. Decompression is only 3.3 times faster. The decoder does not search. It mostly reads and writes memory and files. In the GPU run, 0.38 s of the 0.48 s is system time, which is mainly file input and output.
+
+The GPU file is 4.6\% bigger than the CPU file. The reason is that a thread cannot look back before the start of its slice, so the first 4~KB of each slice has a shorter window. The window size is also a trade-off between time and ratio. In an earlier test with a 128-byte window and 1~KB slices, the GPU needed only 3.9 s, but the file was 86.7\% of the original size.
+
+The speedup is 29 times and not much higher. I expect three reasons. First, one thread per slice gives only about 6,100 threads. A T4 has 40 multiprocessors, and each can hold up to 1,024 threads, so my kernel fills only about 15\% of the thread slots. This leaves little work to hide memory delays. Second, threads in a warp often take different paths (a match or a literal, a short or a long match), so some threads wait for others. Third, every thread reads the input from global memory, which is slow, and I did not use shared memory. I did not measure these effects, so they are my expectations and not results.
+
+My results show the same trends as the paper: a large gain for compression, a smaller gain for decompression, and a small loss in compression ratio. My compression speedup is higher than the 7 to 9 times of Version~1 in the paper. This is expected, because the hardware and the data are different (a GTX 480 and C files in the paper, a Tesla T4 and Wikipedia text here). My decompression speedup is inside the 2.5 to 3.5 times range of the paper, but the paper did not include file input and output. For this reason, I compare trends and not exact numbers.
+
+\section{Conclusion}
+
+LZSS can be parallelized by cutting the file into independent slices. With one thread per slice, my CUDA program is 29 times faster for compression and 3.3 times faster for decompression than one CPU thread, and the file is 2.2 percentage points bigger. These results agree with the paper~\cite{culzss}. I also learned that a fair comparison needs the same settings in both programs, and that the window size and the slice size control the balance between time and compression ratio.
+
+There are some limits. I used only one data set, and each time comes from one run. The baseline uses one CPU thread, so a multi-threaded CPU program would reduce the gap. The times include file input and output, so I did not measure the kernel alone. I did not implement Version~2 of the paper. In future work, I would measure the kernel alone with CUDA events, repeat each run, and test other data sets, such as source code and highly repetitive data. I would also stage each slice in shared memory, test other window and slice sizes, and add Version~2.
+
+\begin{thebibliography}{1}
+
+\bibitem{culzss}
+A.~Ozsoy and M.~Swany, ``CULZSS: LZSS lossless data compression on CUDA,'' in \emph{Proc. IEEE Int. Conf. Cluster Computing (CLUSTER)}, 2011, doi: 10.1109/CLUSTER.2011.52.
+
+\bibitem{dipperstein}
+M.~Dipperstein, ``LZSS (LZ77) discussion and implementation,'' \url{https://michaeldipperstein.github.io/lzss.html}.
+
+\bibitem{storer}
+J.~A.~Storer and T.~G.~Szymanski, ``Data compression via textual substitution,'' \emph{J. ACM}, vol.~29, pp.~928--951, Oct. 1982.
+
+\bibitem{hutter}
+M.~Hutter, ``Hutter Prize for lossless compression of human knowledge (enwik8 data set),'' \url{http://prize.hutter1.net}.
+
+\end{thebibliography}
+
+\end{document}
