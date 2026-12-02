@@ -62,7 +62,7 @@ __global__ void decompress(unsigned char *in, int n, unsigned char *out)
             int code = (src[i] << 8) | src[i + 1];
             i += 2;
             int off = (code >> 4) + 1;
-            int l   = (code & 15) + 3;
+            int l   = (code & 0xf) + 3;
             for (int k = 0; k < l; k++) { dst[pos] = dst[pos - off]; pos++; }
         } else {                                         // literal
             dst[pos++] = src[i++];
