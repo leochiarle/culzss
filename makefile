@@ -1,5 +1,5 @@
-.PHONY:		cpu  clean clean-all
-.SILENT:	cpu  clean clean-all
+.PHONY:		cpu-compile cpu-run gpu-compile gpu-run resutls clean clean-all
+.SILENT:	cpu-compile cpu-run gpu-compile gpu-run resutls clean clean-all
 
 FILE = 				enwik8
 COMPRESSED_CPU = 	res-cpu.txt
